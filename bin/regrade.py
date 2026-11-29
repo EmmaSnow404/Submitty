@@ -57,6 +57,8 @@ def is_active_version(directory):
 
 # Directory holding one autograding log file per day (YYYYMMDD.txt).
 AUTOGRADING_LOG_DIR = '/var/local/submitty/logs/autograding'
+# For now, only interested in Data Structures and Computer Science 1
+REPLAY_COURSES = ("csci1200", "csci1100")
 
 
 def get_current_user():
@@ -64,11 +66,13 @@ def get_current_user():
     return os.getenv("SUDO_USER") or getpass.getuser()
 
 
+def is_same_day(first_time, second_time):
+    return first_time.date() == second_time.date()
+
+
 def validate_replay_range(starttime, endtime):
     """Exit if the replay window is not a forward range within a single day."""
-    if not (starttime.year == endtime.year and
-            starttime.month == endtime.month and
-            starttime.day == endtime.day):
+    if not is_same_day(starttime, endtime):
         print ("ERROR!  invalid replay range ",starttime,"->",endtime, " (must be same day)")
         exit()
     if starttime >= endtime:
@@ -81,6 +85,22 @@ def get_autograding_log_path(day):
     return os.path.join(AUTOGRADING_LOG_DIR, file)
 
 
+def is_in_replay_window(log_time, starttime, endtime):
+    return starttime <= log_time <= endtime
+
+
+def is_grading_start_entry(log_fields):
+    """Batch jobs are skipped; only the "wait:" entry, written when grading started, is replayed."""
+    is_batch_job = log_fields[2].strip() == "BATCH"
+    if is_batch_job:
+        return False
+    return log_fields[5].strip().startswith("wait:")
+
+
+def is_replayable_course(course):
+    return course in REPLAY_COURSES
+
+
 def parse_replay_job(line, starttime, endtime):
     """
     Parse one autograding log line.
@@ -90,25 +110,16 @@ def parse_replay_job(line, starttime, endtime):
     """
     things = line.split('|')
     original_time = dateutils.read_submitty_date(things[0])
-    # skip items outside of this time range
-    if (original_time < starttime or
-        original_time > endtime):
+    if not is_in_replay_window(original_time, starttime, endtime):
         return None
-    # skip batch items
-    if (things[2].strip() == "BATCH"):
+    if not is_grading_start_entry(things):
         return None
-    # only process the "wait" time (when we started grading the item)
-    iswait=things[5].strip()[0:5]
-    if (iswait != "wait:"):
-        return None
-    waittime=float(things[5].split()[1])
     # grab the job name
     my_job = things[4].strip()
     if my_job == "":
         return None
     what = my_job.split('/')
-    # for now, only interested in Data Structures and Computer Science 1
-    if not (what[1]=="csci1200" or what[1]=="csci1100"):
+    if not is_replayable_course(what[1]):
         return None
     return original_time, my_job, what
 
