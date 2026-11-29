@@ -57,6 +57,9 @@ def is_active_version(directory):
 
 # Directory holding one autograding log file per day (YYYYMMDD.txt).
 AUTOGRADING_LOG_DIR = '/var/local/submitty/logs/autograding'
+# Scales the gap between replayed jobs: 1.0 keeps the original pace,
+# 2.0 spreads jobs out to twice the original gap.
+REPLAY_SPEED_MULTIPLIER = 1.0
 # For now, only interested in Data Structures and Computer Science 1
 REPLAY_COURSES = ("csci1200", "csci1100")
 
@@ -73,16 +76,16 @@ def is_same_day(first_time, second_time):
 def validate_replay_range(starttime, endtime):
     """Exit if the replay window is not a forward range within a single day."""
     if not is_same_day(starttime, endtime):
-        print ("ERROR!  invalid replay range ",starttime,"->",endtime, " (must be same day)")
+        print("ERROR!  invalid replay range ", starttime, "->", endtime, " (must be same day)")
         exit()
     if starttime >= endtime:
-        print ("ERROR!  invalid replay range ",starttime,"->",endtime, " (invalid times)")
+        print("ERROR!  invalid replay range ", starttime, "->", endtime, " (invalid times)")
         exit()
 
 
 def get_autograding_log_path(day):
-    file = '{:d}{:02d}{:02d}.txt'.format(day.year, day.month, day.day)
-    return os.path.join(AUTOGRADING_LOG_DIR, file)
+    log_file_name = '{:d}{:02d}{:02d}.txt'.format(day.year, day.month, day.day)
+    return os.path.join(AUTOGRADING_LOG_DIR, log_file_name)
 
 
 def is_in_replay_window(log_time, starttime, endtime):
@@ -101,79 +104,81 @@ def is_replayable_course(course):
     return course in REPLAY_COURSES
 
 
-def parse_replay_job(line, starttime, endtime):
+def parse_replay_job(log_line, starttime, endtime):
     """
     Parse one autograding log line.
 
-    Returns (original_time, my_job, what) for a job that should be replayed,
+    Returns (log_time, job_name, job_parts) for a job that should be replayed,
     or None if the line should be skipped.
     """
-    things = line.split('|')
-    original_time = dateutils.read_submitty_date(things[0])
-    if not is_in_replay_window(original_time, starttime, endtime):
+    log_fields = log_line.split('|')
+    log_time = dateutils.read_submitty_date(log_fields[0])
+    if not is_in_replay_window(log_time, starttime, endtime):
         return None
-    if not is_grading_start_entry(things):
+    if not is_grading_start_entry(log_fields):
         return None
-    # grab the job name
-    my_job = things[4].strip()
-    if my_job == "":
+    job_name = log_fields[4].strip()
+    if job_name == "":
         return None
-    what = my_job.split('/')
-    if not is_replayable_course(what[1]):
+    job_parts = job_name.split('/')
+    if not is_replayable_course(job_parts[1]):
         return None
-    return original_time, my_job, what
+    return log_time, job_name, job_parts
 
 
-def build_replay_queue_item(what, queue_time, sudo_user):
+def build_replay_queue_item(job_parts, queue_time, sudo_user):
     """Build a queue item from a job name of the form term/course/submissions/gradeable/who/version."""
     # FIXME : This will need to be adjust for team assignments
     # and assignments with special required capabilities!
-    return {"term": what[0],
-            "course": what[1],
-            "gradeable": what[3],
-            "user": what[4],
+    term, course, gradeable, who, version = (job_parts[0], job_parts[1], job_parts[3],
+                                             job_parts[4], job_parts[5])
+    return {"term": term,
+            "course": course,
+            "gradeable": gradeable,
+            "user": who,
             "team": "",
-            "who": what[4],
+            "who": who,
             "is_team": False,
-            "version": what[5],
+            "version": version,
             "required_capabilities": "default",
             "queue_time": queue_time,
             "regrade": True,
-            "max_possible_grading_time" : -1,
-            "regrade_by": sudo_user }
+            "max_possible_grading_time": -1,
+            "regrade_by": sudo_user}
 
 
-def write_queue_file(item):
+def write_queue_file(queue_item):
     """Write a queue item to the grading queue directory so the autograder picks it up."""
-    file_name = "__".join([item['term'], item['course'], item['gradeable'], item['who'], item['version']])
-    file_name = os.path.join(SUBMITTY_DATA_DIR, "to_be_graded_queue", file_name)
-    with open(file_name, "w") as open_file:
-        json.dump(item, open_file, sort_keys=True, indent=4)
-    os.system("chmod o+rw {}".format(file_name))
+    file_name = "__".join([queue_item['term'], queue_item['course'], queue_item['gradeable'],
+                           queue_item['who'], queue_item['version']])
+    file_path = os.path.join(SUBMITTY_DATA_DIR, "to_be_graded_queue", file_name)
+    with open(file_path, "w") as open_file:
+        json.dump(queue_item, open_file, sort_keys=True, indent=4)
+    os.system("chmod o+rw {}".format(file_path))
 
 
 # For the specified interval, walks over the log file and creates
 # queue files for these submissions.
-def replay(starttime,endtime):
+def replay(starttime, endtime):
     sudo_user = get_current_user()
-    replay_starttime=datetime.datetime.now()
-    print (replay_starttime,"replay start: ",starttime)
+    replay_starttime = datetime.datetime.now()
+    print(replay_starttime, "replay start: ", starttime)
     validate_replay_range(starttime, endtime)
 
-    with open(get_autograding_log_path(starttime),'r') as lines:
-        for line in lines:
-            replay_job = parse_replay_job(line, starttime, endtime)
+    with open(get_autograding_log_path(starttime), 'r') as log_lines:
+        for log_line in log_lines:
+            replay_job = parse_replay_job(log_line, starttime, endtime)
             if replay_job is None:
                 continue
-            original_time, my_job, what = replay_job
-            # calculate when this job should be relaunched
-            time_multipler=1.0
-            pause_time=replay_starttime+(time_multiplier*(original_time-starttime))
-            pause.until(pause_time)
+            original_time, job_name, job_parts = replay_job
+            # relaunch the job at the same offset from the start of the replay
+            elapsed_since_start = original_time - starttime
+            relaunch_time = replay_starttime + REPLAY_SPEED_MULTIPLIER * elapsed_since_start
+            pause.until(relaunch_time)
             queue_time = dateutils.write_submitty_date()
-            print(datetime.datetime.now(),"      REPLAY: ",original_time," ",my_job)
-            write_queue_file(build_replay_queue_item(what, queue_time, sudo_user))
-    print (datetime.datetime.now(),"replay end: ",endtime)
+            print(datetime.datetime.now(), "      REPLAY: ", original_time, " ", job_name)
+            write_queue_file(build_replay_queue_item(job_parts, queue_time, sudo_user))
+    print(datetime.datetime.now(), "replay end: ", endtime)
 
 
 def main():
