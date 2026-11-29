@@ -55,14 +55,17 @@ def is_active_version(directory):
     return this_version == active_version
 
 
-# For the specified interval, walks over the log file and creates
-# queue files for these submissions.
-def replay(starttime,endtime):
-    sudo_user = os.getenv("SUDO_USER") or getpass.getuser()
-    replay_starttime=datetime.datetime.now()
-    print (replay_starttime,"replay start: ",starttime)
+# Directory holding one autograding log file per day (YYYYMMDD.txt).
+AUTOGRADING_LOG_DIR = '/var/local/submitty/logs/autograding'
 
-    # error checking
+
+def get_current_user():
+    """Return who ran the command, preferring the user who invoked sudo."""
+    return os.getenv("SUDO_USER") or getpass.getuser()
+
+
+def validate_replay_range(starttime, endtime):
+    """Exit if the replay window is not a forward range within a single day."""
     if not (starttime.year == endtime.year and
             starttime.month == endtime.month and
             starttime.day == endtime.day):
@@ -72,58 +75,93 @@ def replay(starttime,endtime):
         print ("ERROR!  invalid replay range ",starttime,"->",endtime, " (invalid times)")
         exit()
 
-    # file the correct file
-    file = '/var/local/submitty/logs/autograding/{:d}{:02d}{:02d}.txt'.format(starttime.year,starttime.month,starttime.day)
-    with open(file,'r') as lines:
+
+def get_autograding_log_path(day):
+    file = '{:d}{:02d}{:02d}.txt'.format(day.year, day.month, day.day)
+    return os.path.join(AUTOGRADING_LOG_DIR, file)
+
+
+def parse_replay_job(line, starttime, endtime):
+    """
+    Parse one autograding log line.
+
+    Returns (original_time, my_job, what) for a job that should be replayed,
+    or None if the line should be skipped.
+    """
+    things = line.split('|')
+    original_time = dateutils.read_submitty_date(things[0])
+    # skip items outside of this time range
+    if (original_time < starttime or
+        original_time > endtime):
+        return None
+    # skip batch items
+    if (things[2].strip() == "BATCH"):
+        return None
+    # only process the "wait" time (when we started grading the item)
+    iswait=things[5].strip()[0:5]
+    if (iswait != "wait:"):
+        return None
+    waittime=float(things[5].split()[1])
+    # grab the job name
+    my_job = things[4].strip()
+    if my_job == "":
+        return None
+    what = my_job.split('/')
+    # for now, only interested in Data Structures and Computer Science 1
+    if not (what[1]=="csci1200" or what[1]=="csci1100"):
+        return None
+    return original_time, my_job, what
+
+
+def build_replay_queue_item(what, queue_time, sudo_user):
+    """Build a queue item from a job name of the form term/course/submissions/gradeable/who/version."""
+    # FIXME : This will need to be adjust for team assignments
+    # and assignments with special required capabilities!
+    return {"term": what[0],
+            "course": what[1],
+            "gradeable": what[3],
+            "user": what[4],
+            "team": "",
+            "who": what[4],
+            "is_team": False,
+            "version": what[5],
+            "required_capabilities": "default",
+            "queue_time": queue_time,
+            "regrade": True,
+            "max_possible_grading_time" : -1,
+            "regrade_by": sudo_user }
+
+
+def write_queue_file(item):
+    """Write a queue item to the grading queue directory so the autograder picks it up."""
+    file_name = "__".join([item['term'], item['course'], item['gradeable'], item['who'], item['version']])
+    file_name = os.path.join(SUBMITTY_DATA_DIR, "to_be_graded_queue", file_name)
+    with open(file_name, "w") as open_file:
+        json.dump(item, open_file, sort_keys=True, indent=4)
+    os.system("chmod o+rw {}".format(file_name))
+
+
+# For the specified interval, walks over the log file and creates
+# queue files for these submissions.
+def replay(starttime,endtime):
+    sudo_user = get_current_user()
+    replay_starttime=datetime.datetime.now()
+    print (replay_starttime,"replay start: ",starttime)
+    validate_replay_range(starttime, endtime)
+
+    with open(get_autograding_log_path(starttime),'r') as lines:
         for line in lines:
-            things = line.split('|')
-            original_time = dateutils.read_submitty_date(things[0])
-            # skip items outside of this time range
-            if (original_time < starttime or
-                original_time > endtime):
+            replay_job = parse_replay_job(line, starttime, endtime)
+            if replay_job is None:
                 continue
-            # skip batch items
-            if (things[2].strip() == "BATCH"):
-                continue
-            # only process the "wait" time (when we started grading the item)
-            iswait=things[5].strip()[0:5]
-            if (iswait != "wait:"):
-                continue
-            waittime=float(things[5].split()[1])
-            # grab the job name
-            my_job = things[4].strip()
-            if my_job == "":
-                continue
-            what = my_job.split('/')
-            # for now, only interested in Data Structures and Computer Science 1
-            if not (what[1]=="csci1200" or what[1]=="csci1100"):
-                continue
+            original_time, my_job, what = replay_job
             # calculate when this job should be relaunched
             time_multipler=1.0
             pause_time=replay_starttime+(time_multiplier*(original_time-starttime))
             pause.until(pause_time)
             queue_time = dateutils.write_submitty_date()
             print(datetime.datetime.now(),"      REPLAY: ",original_time," ",my_job)
-            # FIXME : This will need to be adjust for team assignments
-            # and assignments with special required capabilities!
-            item = {"term": what[0],
-                    "course": what[1],
-                    "gradeable": what[3],
-                    "user": what[4],
-                    "team": "",
-                    "who": what[4],
-                    "is_team": False,
-                    "version": what[5],
-                    "required_capabilities": "default",
-                    "queue_time": queue_time,
-                    "regrade": True,
-                    "max_possible_grading_time" : -1,
-                    "regrade_by": sudo_user }
-            file_name = "__".join([item['term'], item['course'], item['gradeable'], item['who'], item['version']])
-            file_name = os.path.join(SUBMITTY_DATA_DIR, "to_be_graded_queue", file_name)
-            with open(file_name, "w") as open_file:
-                json.dump(item, open_file, sort_keys=True, indent=4)
-                os.system("chmod o+rw {}".format(file_name))  
+            write_queue_file(build_replay_queue_item(what, queue_time, sudo_user))
     print (datetime.datetime.now(),"replay end: ",endtime)
 
 
